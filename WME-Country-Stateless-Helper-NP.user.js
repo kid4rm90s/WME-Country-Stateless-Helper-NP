@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Country Stateless Helper NP
 // @namespace    https://greasyfork.org/users/1087400
-// @version      2.3.0
+// @version      2.3.1
 // @description  Detects when a Nepali city is assigned to a segment/venue and strips any auto-added state (e.g. Uttar Pradesh). Nepal has no states; this prevents cross-border state/country ID conflicts.
 // @author       https://greasyfork.org/en/users/1087400-kid4rm90s
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -22,10 +22,10 @@
 (function () {
   'use strict';
 
-  const updateMessage = `<strong>Version 2.3.0 - 2026-12-01:</strong><br>
-    - Fixed SDK address country detection (<code>address.country?.id</code>) for empty-city Nepali features <br>
-    - Replaced deprecated <code>States.getAllWithoutDefault()</code> and future-proofed Nepal province detection against overlapping Indian state polygons <br>
-    - Added alternate street state cleanup, new-feature interception, lazy border-pan activation, SDK v2.366+ edit/permission guards, and targeted undo/redo tracking <br>`;
+  const updateMessage = `<strong>Version 2.3.1 - 2026-12-01:</strong><br>
+    - Fixed undo loop where undoing a newly added/edited venue or segment re-triggered state stripping <br>
+    - Auto-cascades undo past the script's synthetic state fix so a single <code>Ctrl+Z</code> removes mistakenly added venues/segments <br>
+    - Fixed SDK <code>address.country?.id</code>, replaced deprecated <code>States.getAllWithoutDefault()</code>, and added SDK v2.366+ edit/permission guards <br>`;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
   const downloadUrl =
@@ -52,12 +52,24 @@
   let stopCountryWatch = null;
   /** Set of "dataModelName:objectId" keys currently being fixed — prevents re-entrant loops */
   const currentlyFixing = new Set();
-  /** Set of "dataModelName:objectId" keys skipped while undo was suspended */
-  const deferredDuringUndo = new Set();
-  /** When true, checkAndFixAddress is bypassed to allow undo to complete */
+  /** Pending debounced object checks ("dataModelName:objectId" -> { dataModelName, objectId, requireIsNew }) */
+  const pendingObjectChecks = new Map();
+  let queueFlushTimer = null;
+  const OBJECT_CHECK_DEBOUNCE_MS = 50;
+  /**
+   * 1-based WME ActionManager stack depths pushed automatically by this script.
+   * When the user presses Undo on one of these depths, we cascade `Editing.undo()`
+   * so a single Ctrl+Z undoes the user's actual action (e.g. removing a wrong venue/segment).
+   */
+  const scriptAutoFixDepths = new Set();
+  /** True while this script is executing its own `addCity`/`addStreet`/`updateAddress` mutations */
+  let isApplyingAutoFix = false;
+  /** True while `handleAfterUndo` is cascading `Editing.undo()` past synthetic script actions */
+  let isCascadingUndo = false;
+  /** Tracks redo stack size after undo so Redo (`Ctrl+Y`) can be distinguished from Undo (`Ctrl+Z`) */
+  let lastKnownRedoCount = 0;
+  /** When true, automatic pre-save fixing is suspended while the user is undoing */
   let suspendFixing = false;
-  let resumeFixingTimeout = null;
-  const handleAfterUndoTimeout = 1000; // milliseconds to wait after undo before resuming fixing
 
   // ─── User Configuration ───────────────────────────────────────────────────
 
@@ -168,9 +180,17 @@
     wmeSDK.Events.on({ eventName: 'wme-data-model-objects-changed', eventHandler: handleObjectsChanged });
     wmeSDK.Events.on({ eventName: 'wme-data-model-objects-saved', eventHandler: handleObjectsSaved });
 
-    // Undo/redo handling — allow undo to complete without re-fixing
+    // Undo/redo & edit lifecycle handling — prevent undo re-fix loops and cascade synthetic fixes
+    wmeSDK.Events.on({ eventName: 'wme-after-edit', eventHandler: handleAfterEdit });
     wmeSDK.Events.on({ eventName: 'wme-after-undo', eventHandler: handleAfterUndo });
     wmeSDK.Events.on({ eventName: 'wme-after-redo-clear', eventHandler: handleAfterRedoClear });
+    wmeSDK.Events.on({ eventName: 'wme-no-edits', eventHandler: handleNoEdits });
+    wmeSDK.Events.on({
+      eventName: 'wme-save-finished',
+      eventHandler: ({ success }) => {
+        if (success) resetUndoTracking();
+      },
+    });
 
     // Keep state context fresh on map data loads (e.g. if Nepal provinces are loaded on pan)
     wmeSDK.Events.on({
@@ -246,72 +266,121 @@
     log(`Resolved No-state ID: ${noStateId}, nepalHasOwnStates: ${nepalHasOwnStates}`);
   }
 
-  // ─── Event Handlers ──────────────────────────────────────────────────────
+  // ─── Event Handlers & Debounced Queue ───────────────────────────────────
 
-  /**
-   * Handle wme-data-model-objects-added — intercepts newly drawn segments/venues
-   * (`DataModel.isNew === true`) whose initial address inherited an overlapping state,
-   * while ignoring pre-existing server objects loaded when panning the map.
-   */
-  async function handleObjectsAdded(event) {
-    const { dataModelName, objectIds } = event;
-
-    if (dataModelName !== 'segments' && dataModelName !== 'venues') return;
-    if (nepalHasOwnStates) return;
-
-    let fixCount = 0;
-
-    try {
-      for (const objectId of objectIds) {
-        const idValue = dataModelName === 'segments' ? Number(objectId) : String(objectId);
-        let isNewObject = false;
-        try {
-          isNewObject = await wmeSDK.DataModel.isNew({ dataModelName, objectId: idValue });
-        } catch {
-          continue;
-        }
-        if (isNewObject && (await checkAndFixAddress(dataModelName, objectId))) {
-          fixCount++;
-        }
-      }
-    } catch (e) {
-      console.error(`${scriptName}: objects-added handler failed:`, e);
-      return;
+  function clearPendingObjectChecks() {
+    if (queueFlushTimer !== null) {
+      clearTimeout(queueFlushTimer);
+      queueFlushTimer = null;
     }
+    pendingObjectChecks.clear();
+  }
 
-    if (fixCount > 0) {
-      console.info(`${scriptName}: objects-added — Proactively intercepted ${fixCount} incorrect state(s) on new object(s).`);
-    }
+  function resetUndoTracking() {
+    clearPendingObjectChecks();
+    scriptAutoFixDepths.clear();
+    lastKnownRedoCount = 0;
+    suspendFixing = false;
   }
 
   /**
-   * Handle wme-data-model-objects-changed — fires when objects are modified
-   * in the editor (before save). Primary defense, fixing the address as soon
-   * as WME (or another script) applies a cross-border state.
+   * Queue segment/venue checks over a short 50ms debounce window.
+   * Crucially, inside WME's synchronous `ActionManager.undo()`, `wme-data-model-objects-changed`
+   * fires BEFORE `wme-after-undo`. Deferring to a macrotask ensures `handleAfterUndo()` runs first,
+   * sets `suspendFixing = true`, and cancels this queue before any undo revert can re-trigger a fix.
    */
-  async function handleObjectsChanged(event) {
-    const { dataModelName, objectIds } = event;
-
+  function enqueueObjectChecks(dataModelName, objectIds, requireIsNew) {
     if (dataModelName !== 'segments' && dataModelName !== 'venues') return;
-    if (nepalHasOwnStates) return;
+    if (nepalHasOwnStates || isApplyingAutoFix || isCascadingUndo) return;
 
-    let fixCount = 0;
+    for (const objectId of objectIds) {
+      const key = `${dataModelName}:${objectId}`;
+      if (currentlyFixing.has(key)) continue;
+
+      const existing = pendingObjectChecks.get(key);
+      if (existing) {
+        // If objects-changed also fired for an added object, no longer require isNew check
+        if (!requireIsNew) existing.requireIsNew = false;
+      } else {
+        pendingObjectChecks.set(key, { dataModelName, objectId, requireIsNew });
+      }
+    }
+
+    if (pendingObjectChecks.size === 0 || queueFlushTimer !== null) return;
+
+    queueFlushTimer = setTimeout(() => {
+      queueFlushTimer = null;
+      flushPendingObjectChecks();
+    }, OBJECT_CHECK_DEBOUNCE_MS);
+  }
+
+  async function flushPendingObjectChecks() {
+    if (nepalHasOwnStates || isCascadingUndo || pendingObjectChecks.size === 0) {
+      pendingObjectChecks.clear();
+      return;
+    }
 
     try {
-      for (const objectId of objectIds) {
+      // Distinguish Redo (Ctrl+Y, redoCount decreased) from active Undo (Ctrl+Z)
+      if (suspendFixing) {
+        const currentRedoCount = await wmeSDK.Editing.getRedoChangesCount();
+        if (currentRedoCount < lastKnownRedoCount) {
+          log(`Redo detected (redoCount ${lastKnownRedoCount} → ${currentRedoCount}) — resuming fixes`);
+          suspendFixing = false;
+          lastKnownRedoCount = currentRedoCount;
+        } else {
+          lastKnownRedoCount = currentRedoCount;
+          pendingObjectChecks.clear();
+          return;
+        }
+      }
+
+      const batch = Array.from(pendingObjectChecks.values());
+      pendingObjectChecks.clear();
+
+      let fixCount = 0;
+
+      for (const { dataModelName, objectId, requireIsNew } of batch) {
+        if (suspendFixing || isCascadingUndo) break;
+
+        if (requireIsNew) {
+          const idValue = dataModelName === 'segments' ? Number(objectId) : String(objectId);
+          let isNewObject = false;
+          try {
+            isNewObject = await wmeSDK.DataModel.isNew({ dataModelName, objectId: idValue });
+          } catch {
+            continue;
+          }
+          if (!isNewObject) continue;
+        }
+
         if (await checkAndFixAddress(dataModelName, objectId)) {
           fixCount++;
         }
       }
-    } catch (e) {
-      // Event handlers must never reject in Async mode
-      console.error(`${scriptName}: objects-changed handler failed:`, e);
-      return;
-    }
 
-    if (fixCount > 0) {
-      console.info(`${scriptName}: objects-changed — Proactively intercepted ${fixCount} incorrect state(s).`);
+      if (fixCount > 0) {
+        console.info(`${scriptName}: Proactively intercepted ${fixCount} incorrect state(s).`);
+      }
+    } catch (e) {
+      // Event handlers / async callbacks must never reject unhandled
+      console.error(`${scriptName}: flushPendingObjectChecks failed:`, e);
     }
+  }
+
+  /**
+   * Handle wme-data-model-objects-added — queues newly drawn segments/venues
+   * (`DataModel.isNew === true`), ignoring pre-existing server objects loaded on pan.
+   */
+  function handleObjectsAdded(event) {
+    enqueueObjectChecks(event.dataModelName, event.objectIds, true);
+  }
+
+  /**
+   * Handle wme-data-model-objects-changed — queues modified segments/venues before save.
+   */
+  function handleObjectsChanged(event) {
+    enqueueObjectChecks(event.dataModelName, event.objectIds, false);
   }
 
   /**
@@ -324,6 +393,9 @@
 
     if (dataModelName !== 'segments' && dataModelName !== 'venues') return;
     if (nepalHasOwnStates) return;
+
+    // User explicitly saved — clear any prior undo suspension
+    resetUndoTracking();
 
     let needsFix = false;
 
@@ -468,6 +540,29 @@
   }
 
   /**
+   * Execute an automatic SDK mutation while suppressing self-triggered edit/change listeners
+   * and recording the exact WME ActionManager undo stack depth(s) pushed by this script.
+   *
+   * @template T
+   * @param {() => Promise<T>} mutationFn
+   * @returns {Promise<T>}
+   */
+  async function runTrackedAutoFixMutation(mutationFn) {
+    isApplyingAutoFix = true;
+    try {
+      const beforeCount = await wmeSDK.Editing.getUnsavedChangesCount();
+      const result = await mutationFn();
+      const afterCount = await wmeSDK.Editing.getUnsavedChangesCount();
+      for (let depth = beforeCount + 1; depth <= afterCount; depth++) {
+        scriptAutoFixDepths.add(depth);
+      }
+      return result;
+    } finally {
+      isApplyingAutoFix = false;
+    }
+  }
+
+  /**
    * For a given segment or venue, read its current address (and alternate streets for segments).
    * If Nepal has no states configured in WME yet, strip any non-default state
    * by setting `stateId` to the "no-state" default.
@@ -478,14 +573,9 @@
    */
   async function checkAndFixAddress(dataModelName, objectId) {
     if (!nepalCountryId || !noStateId || nepalHasOwnStates) return false;
+    if (suspendFixing || isCascadingUndo) return false;
 
     const fixKey = `${dataModelName}:${objectId}`;
-
-    // Allow undo to complete without re-fixing; remember key in case redo stack clears
-    if (suspendFixing) {
-      deferredDuringUndo.add(fixKey);
-      return false;
-    }
 
     // Recursion guard: skip if we're already fixing this object
     if (currentlyFixing.has(fixKey)) return false;
@@ -544,50 +634,58 @@
           return false;
         }
 
-        const altResult = await resolveCleanAlternateStreetIds(seg.alternateStreetIds);
-        if (!primaryNeedsFix && !altResult.changed) {
-          return false;
-        }
+        // Re-check undo state right before mutating in case Undo occurred during async reads
+        if (suspendFixing || isCascadingUndo) return false;
 
-        const detectedStates = [
-          ...(primaryNeedsFix ? [`"${address.state.name}" (ID ${address.state.id})`] : []),
-          ...altResult.strippedNames.map((n) => `alt "${n}"`),
-        ].join(', ');
+        return await runTrackedAutoFixMutation(async () => {
+          const altResult = altNeedsFix
+            ? await resolveCleanAlternateStreetIds(seg.alternateStreetIds)
+            : { streetIds: seg.alternateStreetIds ?? [], changed: false, strippedNames: [] };
 
-        console.info(
-          `${scriptName}: *** FIX TRIGGERED for segment ${objectId} — state ${detectedStates}` +
-            ` set in stateless country, overriding with no-state (ID ${noStateId})`
-        );
-        WazeToastr.Alerts.info(
-          scriptName,
-          `Fix triggered for segment: state ${detectedStates} → no-state.`,
-          false,
-          false,
-          4000
-        );
-
-        let addressData;
-        if (primaryNeedsFix) {
-          // Form B (SegmentAddressData raw components — no houseNumber property on segments)
-          addressData = {
-            countryId: nepalCountryId,
-            stateId: noStateId,
-            cityName: address.city?.name ?? '',
-            streetName: address.street?.name ?? '',
-          };
-          if (altResult.streetIds.length) {
-            addressData.alternateStreetIds = altResult.streetIds;
+          if (!primaryNeedsFix && !altResult.changed) {
+            return false;
           }
-        } else {
-          // Only alternate street(s) had an invalid state — preserve primaryStreetId via Form A
-          addressData = {
-            primaryStreetId: seg.primaryStreetId,
-            alternateStreetIds: altResult.streetIds,
-          };
-        }
 
-        await wmeSDK.DataModel.Segments.updateAddress({ segmentId: idValue, addressData });
-        return true;
+          const detectedStates = [
+            ...(primaryNeedsFix ? [`"${address.state.name}" (ID ${address.state.id})`] : []),
+            ...altResult.strippedNames.map((n) => `alt "${n}"`),
+          ].join(', ');
+
+          console.info(
+            `${scriptName}: *** FIX TRIGGERED for segment ${objectId} — state ${detectedStates}` +
+              ` set in stateless country, overriding with no-state (ID ${noStateId})`
+          );
+          WazeToastr.Alerts.info(
+            scriptName,
+            `Fix triggered for segment: state ${detectedStates} → no-state.`,
+            false,
+            false,
+            4000
+          );
+
+          let addressData;
+          if (primaryNeedsFix) {
+            // Form B (SegmentAddressData raw components — no houseNumber property on segments)
+            addressData = {
+              countryId: nepalCountryId,
+              stateId: noStateId,
+              cityName: address.city?.name ?? '',
+              streetName: address.street?.name ?? '',
+            };
+            if (altResult.streetIds.length) {
+              addressData.alternateStreetIds = altResult.streetIds;
+            }
+          } else {
+            // Only alternate street(s) had an invalid state — preserve primaryStreetId via Form A
+            addressData = {
+              primaryStreetId: seg.primaryStreetId,
+              alternateStreetIds: altResult.streetIds,
+            };
+          }
+
+          await wmeSDK.DataModel.Segments.updateAddress({ segmentId: idValue, addressData });
+          return true;
+        });
       } else {
         const venue = await wmeSDK.DataModel.Venues.getById({ venueId: idValue });
         // Unapproved PUR venues and ad-locked venues cannot be edited (Venue JSDoc)
@@ -606,32 +704,37 @@
           return false;
         }
 
-        console.info(
-          `${scriptName}: *** FIX TRIGGERED for venue ${objectId}` +
-            ` — state "${address.state.name}" (ID ${address.state.id})` +
-            ` set in stateless country, overriding with no-state (ID ${noStateId})`
-        );
-        WazeToastr.Alerts.info(
-          scriptName,
-          `Fix triggered for venue: state "${address.state.name}" → no-state.`,
-          false,
-          false,
-          4000
-        );
+        // Re-check undo state right before mutating in case Undo occurred during async reads
+        if (suspendFixing || isCascadingUndo) return false;
 
-        // Form B (VenueAddressData raw components)
-        const addressData = {
-          countryId: nepalCountryId,
-          stateId: noStateId,
-          cityName: address.city?.name ?? '',
-          streetName: address.street?.name ?? '',
-        };
-        if (address.houseNumber != null) {
-          addressData.houseNumber = address.houseNumber;
-        }
+        return await runTrackedAutoFixMutation(async () => {
+          console.info(
+            `${scriptName}: *** FIX TRIGGERED for venue ${objectId}` +
+              ` — state "${address.state.name}" (ID ${address.state.id})` +
+              ` set in stateless country, overriding with no-state (ID ${noStateId})`
+          );
+          WazeToastr.Alerts.info(
+            scriptName,
+            `Fix triggered for venue: state "${address.state.name}" → no-state.`,
+            false,
+            false,
+            4000
+          );
 
-        await wmeSDK.DataModel.Venues.updateAddress({ venueId: idValue, addressData });
-        return true;
+          // Form B (VenueAddressData raw components)
+          const addressData = {
+            countryId: nepalCountryId,
+            stateId: noStateId,
+            cityName: address.city?.name ?? '',
+            streetName: address.street?.name ?? '',
+          };
+          if (address.houseNumber != null) {
+            addressData.houseNumber = address.houseNumber;
+          }
+
+          await wmeSDK.DataModel.Venues.updateAddress({ venueId: idValue, addressData });
+          return true;
+        });
       }
     } catch (e) {
       if (
@@ -652,47 +755,97 @@
     }
   }
 
-  // ─── Undo / Redo Handlers ───────────────────────────────────────────────
+  // ─── Undo / Redo & Edit Lifecycle Handlers ──────────────────────────────
 
   /**
-   * After undo, briefly suspend fixing so the undo stack can complete.
-   * Without this, our fix action is undone, then objects-changed fires,
-   * and we re-fix immediately — making undo impossible.
+   * Fires after any genuine user create/edit/delete action (`wme-after-edit`).
+   * Resumes automatic state stripping after an earlier undo session.
    */
-  function handleAfterUndo() {
-    suspendFixing = true;
-    clearTimeout(resumeFixingTimeout);
-    resumeFixingTimeout = setTimeout(() => {
-      suspendFixing = false;
-    }, handleAfterUndoTimeout);
+  function handleAfterEdit() {
+    if (isApplyingAutoFix || isCascadingUndo) return;
+    suspendFixing = false;
   }
 
   /**
-   * After redo-stack clear (user made a new edit after undoing), resume fixing
-   * and re-check only the specific objects whose fixes were deferred during undo
-   * instead of scanning untouched viewport objects.
+   * Fires after WME performs an undo (`wme-after-undo`).
+   * 1. Synchronously suspends fixing and cancels any queued `objects-changed` checks
+   *    (which WME dispatches *before* `wme-after-undo` inside `ActionManager.undo()`).
+   * 2. If the action just undone was pushed automatically by this script (tracked in
+   *    `scriptAutoFixDepths`), cascades `wmeSDK.Editing.undo()` so a single `Ctrl+Z`
+   *    also undoes the user's underlying action (e.g. removing a mistakenly added venue/segment).
    */
-  async function handleAfterRedoClear() {
-    clearTimeout(resumeFixingTimeout);
-    suspendFixing = false;
+  async function handleAfterUndo() {
+    // Must be synchronous BEFORE any await so queued handlers see it immediately
+    suspendFixing = true;
+    clearPendingObjectChecks();
 
-    if (deferredDuringUndo.size === 0 || nepalHasOwnStates) return;
+    // Prevent re-entrant loop when our own cascaded `Editing.undo()` fires `wme-after-undo`
+    if (isCascadingUndo) return;
 
-    const keysToCheck = Array.from(deferredDuringUndo);
-    deferredDuringUndo.clear();
-
+    isCascadingUndo = true;
     try {
-      for (const key of keysToCheck) {
-        const sepIdx = key.indexOf(':');
-        if (sepIdx === -1) continue;
-        const model = key.slice(0, sepIdx);
-        const rawId = key.slice(sepIdx + 1);
-        await checkAndFixAddress(model, rawId);
+      let currentCount = await wmeSDK.Editing.getUnsavedChangesCount();
+      let justUndoneDepth = currentCount + 1;
+
+      while (scriptAutoFixDepths.has(justUndoneDepth) && currentCount > 0) {
+        scriptAutoFixDepths.delete(justUndoneDepth);
+        log(`Cascading undo past synthetic state-fix at stack depth ${justUndoneDepth}`);
+        await wmeSDK.Editing.undo();
+        currentCount = await wmeSDK.Editing.getUnsavedChangesCount();
+        justUndoneDepth = currentCount + 1;
+      }
+
+      // Prune any stale depths above currentCount
+      for (const depth of scriptAutoFixDepths) {
+        if (depth > currentCount) {
+          scriptAutoFixDepths.delete(depth);
+        }
+      }
+
+      lastKnownRedoCount = await wmeSDK.Editing.getRedoChangesCount();
+
+      // If all edits have been undone, immediately re-arm for the next fresh edit
+      if (currentCount === 0) {
+        suspendFixing = false;
       }
     } catch (e) {
-      // Event handlers must never reject in Async mode
-      console.error(`${scriptName}: redo-clear deferred check failed:`, e);
+      if (!(e instanceof wmeSDK.Errors.InvalidStateError)) {
+        console.error(`${scriptName}: after-undo handler failed:`, e);
+      }
+    } finally {
+      clearPendingObjectChecks();
+      isCascadingUndo = false;
     }
+  }
+
+  /**
+   * Fires when the user performs a new edit while redo history existed (`wme-after-redo-clear`).
+   * Ignores redo-clears caused by our own auto-fix; otherwise resumes normal fixing.
+   */
+  async function handleAfterRedoClear() {
+    if (isApplyingAutoFix || isCascadingUndo) return;
+
+    suspendFixing = false;
+    lastKnownRedoCount = 0;
+
+    try {
+      const currentCount = await wmeSDK.Editing.getUnsavedChangesCount();
+      for (const depth of scriptAutoFixDepths) {
+        if (depth > currentCount) {
+          scriptAutoFixDepths.delete(depth);
+        }
+      }
+    } catch (e) {
+      console.error(`${scriptName}: after-redo-clear handler failed:`, e);
+    }
+  }
+
+  /**
+   * Fires when the last edit is undone or saved (`wme-no-edits`).
+   */
+  function handleNoEdits() {
+    if (isCascadingUndo) return;
+    resetUndoTracking();
   }
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -726,6 +879,9 @@
 })();
 
 /* Changelog
+<strong>Version 2.3.1 - 2026-12-01:</strong><br>
+    - Fixed undo re-trigger loop (objects-changed firing before wme-after-undo) <br>
+    - Added ActionManager depth tracking + Editing.undo() cascade so a single Ctrl+Z removes mistakenly added venues/segments <br>
 <strong>Version 2.3.0 - 2026-12-01:</strong><br>
     - Fixed BaseAddress country detection (address.country?.id) <br>
     - Replaced deprecated States.getAllWithoutDefault() and future-proofed nepalHasOwnStates against overlapping Indian state polygons <br>
